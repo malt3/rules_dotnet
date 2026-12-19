@@ -43,6 +43,8 @@ load(
 load("//dotnet/private/sdk:packs.bzl", "NETCORE_FRAMEWORK", "WASM_RID", "WINDOWS_ONLY_FRAMEWORKS")
 load("//dotnet/private/sdk/runtime_packs:runtime_pack.bzl", "runtime_pack_of_frameworks")
 load("//dotnet/private/transitions:tfm_transition.bzl", "publish_binary_transition", "tfm_transition")
+load(":data_groups.bzl", "project_data", "publish_data_aspect")
+load(":runfiles_groups.bzl", "PublishGroupsInfo")
 
 def _binary(ctx):
     return ctx.split_attr.binary["binary"]
@@ -336,17 +338,60 @@ def _directory_publish(ctx, publish, managed):
         "Creating apphost shim for %{label}",
     )
 
+    data = managed.assembly_files.data
+    describe_publish = ctx.attr.self_contained and publish.runtime_identifier.startswith("linux-") and not ctx.attr.ready_to_run
+    if describe_publish:
+        # Bazel deduplicates identical Files first, then the last distinct
+        # configuration at an rlocation wins. Ship that same winner in layers.
+        data_by_path = {to_rlocation_path(ctx, file): file for file in depset(data).to_list()}
+
+        # Bazel adds the executable last, just as _runfiles_entries does.
+        # A data file at that path must not also claim the apphost's slot.
+        data_by_path.pop(to_rlocation_path(ctx, apphost), None)
+        data = data_by_path.values()
+
     output_groups = _publish_layers(
         ctx,
         dicts.add(
             entries,
             {file.basename: file for file in [apphost, managed.runtimeconfig, managed.depsjson]},
-            _runfiles_entries(ctx, apphost, managed.assembly_files.data),
+            _runfiles_entries(ctx, apphost, data),
         ),
         managed.layers,
     )
 
-    return [
+    group_info = []
+    if describe_publish:
+        # Apphost siblings have publish-relative paths outside the runfiles
+        # tree. Keep their original inputs so each layer can build independently.
+        siblings = {layer: [] for layer in _LAYERS}
+        for path, source in entries.items():
+            siblings[managed.layers.get(source.path, "app")].append((path, source))
+        for file in [apphost, managed.runtimeconfig, managed.depsjson]:
+            siblings["app"].append((file.basename, file))
+
+        groups = {layer: [] for layer in _LAYERS}
+        owners, metadata = project_data(_binary(ctx), [publish.assembly_info] + publish.transitive_runtime_deps, data)
+        data_layers = {}
+        fine_groups = {}
+        for file in data:
+            layer = managed.layers.get(file.path, "app")
+            data_layers[file] = layer
+            if file in owners:
+                fine_groups.setdefault(owners[file], []).append(file)
+            else:
+                # External assembly providers may expose only flattened files.
+                groups[layer].append(file)
+        groups["app"].append(apphost)
+        group_info.append(PublishGroupsInfo(
+            siblings = siblings,
+            data_layers = data_layers,
+            fine_groups = [(name, depset(files), metadata.get(name)) for name, files in fine_groups.items()],
+            files = {layer: depset(files) for layer, files in groups.items()},
+            repo_mapping = _binary(ctx)[DefaultInfo].files_to_run.repo_mapping_manifest,
+        ))
+
+    return group_info + [
         DefaultInfo(
             executable = apphost,
             files = depset([apphost, main_dll, managed.runtimeconfig, managed.depsjson] + published),
@@ -354,7 +399,7 @@ def _directory_publish(ctx, publish, managed):
             # resolves them with the runfiles library, and packaging has to
             # carry runfiles along (`include_runfiles` on rules_pkg's
             # `pkg_tar`, for one).
-            runfiles = ctx.runfiles(files = managed.assembly_files.data),
+            runfiles = ctx.runfiles(files = data),
         ),
         OutputGroupInfo(**output_groups),
     ]
@@ -867,11 +912,14 @@ _publish_binary = rule(
     # Read by the C/C++ toolchain a NativeAOT publish links with.
     fragments = ["cpp"],
     attrs = {
+        "_aspect_rule_hints": attr.label_list(default = [Label(":describer")]),
+        "_runfiles_group_attrs": attr.string_list(default = []),
         "binary": attr.label(
             doc = "The .NET binary to publish.",
             # The `native_tools` branch carries only the compiler.
             providers = [[DotnetBinaryInfo], [DotnetNativeToolsInfo]],
             cfg = publish_binary_transition,
+            aspects = [publish_data_aspect],
             mandatory = True,
         ),
         "self_contained": attr.bool(
