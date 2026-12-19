@@ -2,6 +2,18 @@ load("@bazel_lib//:bzl_library.bzl", "bzl_library")
 load("@bazel_skylib//rules:common_settings.bzl", "bool_setting", "string_setting")
 load(":cc_link_toolchain.bzl", "cc_link_toolchain")
 load(":native_tools.bzl", "native_tools")
+load(":runfiles_groups.bzl", "publish_group_describer")
+
+publish_group_describer(
+    name = "describer",
+    visibility = ["//visibility:public"],
+)
+
+bzl_library(
+    name = "runfiles_groups",
+    srcs = ["runfiles_groups.bzl"],
+    deps = ["@rules_runfiles_group//runfiles_group:describe"],
+)
 
 # True only on the edge from a publish to its binary, so that the binary can
 # tell itself apart from a binary it depends on.
@@ -150,6 +162,7 @@ bzl_library(
     deps = [
         ":copy_script_bzl",
         ":native_aot_bzl",
+        ":runfiles_groups",
         "//dotnet/private:common",
         "//dotnet/private:providers",
         "//dotnet/private/rules/blazor:blazor_wasm_publish",

@@ -31,6 +31,7 @@ use_repo(paket, "paket.paket_cli", "paket.rules_dotnet_nuget_packages")
 bazel_dep(name = "bazel_skylib", version = "1.8.1")
 bazel_dep(name = "platforms", version = "1.0.0")
 bazel_dep(name = "bazel_lib", version = "3.0.0")
+bazel_dep(name = "rules_runfiles_group", version = "1.0.0-rc.1")
 bazel_dep(name = "rules_shell", version = "0.5.0")
 
 # `publish_binary` links a NativeAOT publish with the cc toolchain APIs.
@@ -59,6 +60,13 @@ bazel_dep(name = "bazel_ci_rules", version = "1.0.0", dev_dependency = True)
 
 # Builds container layers from a publish in the tests.
 bazel_dep(name = "rules_img", version = "0.3.22", dev_dependency = True)
+
+# The published image rules use the 0.1 packager API. Keep their test graph
+# on that API while the publish rule and its example use the BCR release candidate.
+multiple_version_override(
+    module_name = "rules_runfiles_group",
+    versions = ["0.1.0", "1.0.0-rc.1"],
+)
 
 # The LLVM toolchains are registered selectively in .bazelrc
 bazel_dep(name = "llvm", version = "0.8.19", dev_dependency = True)

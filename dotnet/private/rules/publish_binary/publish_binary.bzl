@@ -43,6 +43,7 @@ load(
 load("//dotnet/private/sdk:packs.bzl", "NETCORE_FRAMEWORK", "WASM_RID", "WINDOWS_ONLY_FRAMEWORKS")
 load("//dotnet/private/sdk/runtime_packs:runtime_pack.bzl", "runtime_pack_of_frameworks")
 load("//dotnet/private/transitions:tfm_transition.bzl", "publish_binary_transition", "tfm_transition")
+load(":runfiles_groups.bzl", "PublishGroupsInfo")
 
 def _binary(ctx):
     return ctx.split_attr.binary["binary"]
@@ -346,7 +347,27 @@ def _directory_publish(ctx, publish, managed):
         managed.layers,
     )
 
-    return [
+    group_info = []
+    if ctx.attr.self_contained and publish.runtime_identifier.startswith("linux-") and not ctx.attr.ready_to_run:
+        # Apphost siblings have publish-relative paths outside the runfiles
+        # tree. Keep their original inputs so each layer can build independently.
+        siblings = {layer: [] for layer in _LAYERS}
+        for path, source in entries.items():
+            siblings[managed.layers.get(source.path, "app")].append((path, source))
+        for file in [apphost, managed.runtimeconfig, managed.depsjson]:
+            siblings["app"].append((file.basename, file))
+
+        groups = {layer: [] for layer in _LAYERS}
+        for file in managed.assembly_files.data:
+            groups[managed.layers.get(file.path, "app")].append(file)
+        groups["app"].append(apphost)
+        group_info.append(PublishGroupsInfo(
+            siblings = siblings,
+            files = {layer: depset(files) for layer, files in groups.items()},
+            repo_mapping = _binary(ctx)[DefaultInfo].files_to_run.repo_mapping_manifest,
+        ))
+
+    return group_info + [
         DefaultInfo(
             executable = apphost,
             files = depset([apphost, main_dll, managed.runtimeconfig, managed.depsjson] + published),
@@ -867,6 +888,8 @@ _publish_binary = rule(
     # Read by the C/C++ toolchain a NativeAOT publish links with.
     fragments = ["cpp"],
     attrs = {
+        "_aspect_rule_hints": attr.label_list(default = [Label(":describer")]),
+        "_runfiles_group_attrs": attr.string_list(default = []),
         "binary": attr.label(
             doc = "The .NET binary to publish.",
             # The `native_tools` branch carries only the compiler.

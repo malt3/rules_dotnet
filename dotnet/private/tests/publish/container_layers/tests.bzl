@@ -5,6 +5,7 @@ load("@rules_testing//lib:truth.bzl", "matching")
 load("@rules_testing//lib:util.bzl", "TestingAspectInfo")
 load("//dotnet:defs.bzl", "publish_binary")
 load("//dotnet/private:providers.bzl", "DotnetNativeToolsInfo")
+load("//dotnet/private/rules/publish_binary:runfiles_groups.bzl", "PublishGroupsInfo")
 load("//dotnet/private/tests:utils.bzl", "published_binary", "ready_to_run_images_below")
 
 LAYERS = ["runtime", "third_party", "first_party", "app"]
@@ -167,6 +168,24 @@ def _self_contained_test_impl(env, target):
         "data-file",
         _repo_mapping(target).basename,
     ])
+
+def _described_publish_test(name):
+    _publish_test(name, _described_publish_test_impl, runtime_identifier = "linux-x64", self_contained = True)
+
+def _described_publish_test_impl(env, target):
+    info = target[PublishGroupsInfo]
+    default = target[DefaultInfo]
+    expected = default.default_runfiles.files
+    owned = [file for files in info.files.values() for file in files.to_list()]
+    env.expect.that_collection(owned).contains_exactly(expected.to_list())
+
+    # The packager can read each group's original inputs without building the
+    # directory-wide publish copy. The app also carries the binary's mapping.
+    for layer, sources in _layers(target).items():
+        described = [file for _, file in info.siblings[layer]] + info.files[layer].to_list()
+        if layer == "app":
+            described.append(info.repo_mapping)
+        env.expect.that_collection(depset(described).to_list()).contains_exactly(depset(sources).to_list())
 
 def _framework_dependent_test(name):
     _publish_test(name, _framework_dependent_test_impl, self_contained = False)
@@ -450,6 +469,7 @@ def container_layers_test_suite(name):
         name = name,
         tests = [
             _self_contained_test,
+            _described_publish_test,
             _framework_dependent_test,
             _ready_to_run_test,
             _shared_ready_to_run_test,

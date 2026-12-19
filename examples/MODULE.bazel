@@ -47,7 +47,15 @@ paket_example.parse(
 use_repo(paket_example, "paket.main", "paket.othergroup")
 
 # Builds the container images in //container_image.
+bazel_dep(name = "rules_runfiles_group", version = "1.0.0-rc.1", dev_dependency = True)
 bazel_dep(name = "rules_img", version = "0.3.22")
+
+# The published image rules use the 0.1 packager API. Keep their test graph
+# on that API while the publish rule and its example use the BCR release candidate.
+multiple_version_override(
+    module_name = "rules_runfiles_group",
+    versions = ["0.1.0", "1.0.0-rc.1"],
+)
 
 pull = use_repo_rule("@rules_img//img:pull.bzl", "pull")
 
