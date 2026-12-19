@@ -1,10 +1,12 @@
 """Asserts how a publish splits into container layers."""
 
+load("@rules_runfiles_group//runfiles_group:describe.bzl", "describe")
 load("@rules_testing//lib:analysis_test.bzl", "analysis_test", "test_suite")
 load("@rules_testing//lib:truth.bzl", "matching")
 load("@rules_testing//lib:util.bzl", "TestingAspectInfo")
-load("//dotnet:defs.bzl", "publish_binary")
+load("//dotnet:defs.bzl", "csharp_binary", "csharp_library", "import_library", "publish_binary")
 load("//dotnet/private:providers.bzl", "DotnetNativeToolsInfo")
+load("//dotnet/private/rules/publish_binary:runfiles_groups.bzl", "PublishGroupsInfo")
 load("//dotnet/private/tests:utils.bzl", "published_binary", "ready_to_run_images_below")
 
 LAYERS = ["runtime", "third_party", "first_party", "app"]
@@ -167,6 +169,27 @@ def _self_contained_test_impl(env, target):
         "data-file",
         _repo_mapping(target).basename,
     ])
+
+def _described_publish_test(name):
+    _publish_test(name, _described_publish_test_impl, runtime_identifier = "linux-x64", self_contained = True)
+
+def _described_publish_test_impl(env, target):
+    info = target[PublishGroupsInfo]
+    default = target[DefaultInfo]
+    expected = default.default_runfiles.files
+    owned = [file for files in info.files.values() for file in files.to_list()]
+    fine_files = [file for _, files, _ in info.fine_groups for file in files.to_list()]
+    owned.extend(fine_files)
+    env.expect.that_collection(owned).contains_exactly(expected.to_list())
+
+    # The packager can read each group's original inputs without building the
+    # directory-wide publish copy. The app also carries the binary's mapping.
+    for layer, sources in _layers(target).items():
+        described = [file for _, file in info.siblings[layer]] + info.files[layer].to_list()
+        described.extend([file for file in fine_files if info.data_layers[file] == layer])
+        if layer == "app":
+            described.append(info.repo_mapping)
+        env.expect.that_collection(depset(described).to_list()).contains_exactly(depset(sources).to_list())
 
 def _framework_dependent_test(name):
     _publish_test(name, _framework_dependent_test_impl, self_contained = False)
@@ -445,11 +468,96 @@ def _data_test_impl(env, target):
     env.expect.that_collection(_basenames(layers["app"])).contains_at_least(["data_app.dll", "app-data.txt"])
     env.expect.that_collection(layers["app"]).contains(_repo_mapping(target))
 
+def _data_source_impl(ctx):
+    return [DefaultInfo(
+        files = depset([ctx.file.src]),
+        runfiles = ctx.runfiles(
+            files = [ctx.file.src, ctx.file.extra],
+            symlinks = {"alias": ctx.file.src},
+        ),
+    )]
+
+def _describe_source(target, ctx):
+    protected = ctx.rule.attr.protected
+    return describe.node(add = [describe.entry(
+        name = "test#shared",
+        content = target[DefaultInfo].default_runfiles,
+        kind = "third_party" if protected else "",
+        rank = -99 if protected else -1,
+        weight = 12 if protected else 1,
+        do_not_merge = protected,
+        merge_affinity = "test" if protected else "",
+    )])
+
+_data_hint = describe.make_describer_rule(describe = _describe_source)
+
+_data_source = rule(
+    implementation = _data_source_impl,
+    attrs = {
+        "src": attr.label(allow_single_file = True),
+        "extra": attr.label(allow_single_file = True),
+        "protected": attr.bool(),
+        "_aspect_rule_hints": attr.label_list(default = [Label(":data_hint")]),
+        "_runfiles_group_attrs": attr.string_list(default = []),
+    },
+)
+
+def _projected_data_test(name):
+    _data_hint(name = "data_hint")
+    for source in ["protected", "other"]:
+        _data_source(
+            name = source,
+            src = "lib-data.txt",
+            extra = "DataLib.cs",
+            protected = source == "protected",
+        )
+
+    # The same output in two configurations, in order A, B, A. Bazel
+    # deduplicates the repeated A before the path conflict is resolved.
+    native.genrule(name = "generated", outs = ["shared.txt"], cmd = "echo data > $@")
+    native.filegroup(name = "base_data", srcs = [":generated"])
+    native.filegroup(name = "native_data", srcs = [":generated"])
+    import_library(
+        name = "imported",
+        library_name = "imported",
+        version = "1.0.0",
+        data = [":native_data"],
+    )
+    csharp_library(
+        name = "with_data",
+        srcs = ["DataLib.cs"],
+        data = [":base_data", ":protected"],
+        target_frameworks = ["net10.0"],
+    )
+    csharp_binary(
+        name = "projection",
+        srcs = ["Net9App.cs"],
+        data = [":base_data", ":other", "app-data.txt"],
+        deps = [":imported", ":with_data", "//tools/runfiles"],
+        target_frameworks = ["net10.0"],
+    )
+    _publish_test(name, _projected_data_test_impl, binary = ":projection", runtime_identifier = "linux-x64", self_contained = True)
+
+def _projected_data_test_impl(env, target):
+    _described_publish_test_impl(env, target)
+    groups = {name: (files, metadata) for name, files, metadata in target[PublishGroupsInfo].fine_groups}
+    env.expect.that_collection(groups.keys()).contains_exactly(["test#shared", Label(":native_data"), Label(":app-data.txt")])
+    files, metadata = groups["test#shared"]
+    env.expect.that_collection(_basenames(files.to_list())).contains_exactly(["lib-data.txt"])
+    env.expect.that_bool(metadata.do_not_merge).equals(True)
+    env.expect.that_int(metadata.rank).equals(-99)
+    env.expect.that_int(metadata.weight).equals(12)
+    env.expect.that_str(metadata.kind).equals("third_party")
+    env.expect.that_str(metadata.merge_affinity).equals("test")
+    env.expect.that_collection(_basenames(groups[Label(":native_data")][0].to_list())).contains_exactly(["shared.txt"])
+
 def container_layers_test_suite(name):
     test_suite(
         name = name,
         tests = [
             _self_contained_test,
+            _described_publish_test,
+            _projected_data_test,
             _framework_dependent_test,
             _ready_to_run_test,
             _shared_ready_to_run_test,
