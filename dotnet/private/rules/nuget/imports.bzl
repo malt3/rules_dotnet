@@ -133,6 +133,7 @@ import_library = rule(
 file groups are expected to already be resolved for the target framework and
 runtime identifier being built.""",
     attrs = dicts.add(READY_TO_RUN_ATTRS, {
+        "_publish_data_attrs": attr.string_list(default = ["data", "deps"]),
         "library_name": attr.string(
             doc = "The package id. Names the library in the `deps.json` of a binary that depends on it.",
             mandatory = True,
@@ -309,6 +310,7 @@ import_dll = rule(
     _import_dll,
     doc = "Imports a single prebuilt assembly, which is both referenced at compile time and loaded at run time.",
     attrs = {
+        "_publish_data_attrs": attr.string_list(default = ["data"]),
         "dll": attr.label(
             doc = "The assembly. Its file name, less `.dll`, is the assembly name.",
             mandatory = True,
