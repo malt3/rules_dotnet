@@ -43,6 +43,8 @@ load(
 load("//dotnet/private/sdk:packs.bzl", "NETCORE_FRAMEWORK", "WASM_RID", "WINDOWS_ONLY_FRAMEWORKS")
 load("//dotnet/private/sdk/runtime_packs:runtime_pack.bzl", "runtime_pack_of_frameworks")
 load("//dotnet/private/transitions:tfm_transition.bzl", "publish_binary_transition", "tfm_transition")
+load(":data_groups.bzl", "project_data", "publish_data_aspect")
+load(":runfiles_groups.bzl", "PublishGroupsInfo")
 
 def _binary(ctx):
     return ctx.split_attr.binary["binary"]
@@ -310,6 +312,16 @@ def _managed_files(ctx, publish):
         layers = _dependency_layers(publish.transitive_runtime_deps, publish.runtime_pack_info, ready_to_run),
     )
 
+def _has_runfile_ancestor(path, entries):
+    # Bazel's manifest omits mappings below a runfile, even if the child
+    # was declared first. Check path components, not arbitrary prefixes.
+    end = -1
+    for _ in range(path.count("/")):
+        end = path.find("/", end + 1)
+        if path[:end] in entries:
+            return True
+    return False
+
 def _directory_publish(ctx, publish, managed):
     """A framework-dependent or self-contained publish: a directory started by an apphost."""
     root = "{}/publish/{}".format(ctx.label.name, publish.runtime_identifier)
@@ -336,17 +348,68 @@ def _directory_publish(ctx, publish, managed):
         "Creating apphost shim for %{label}",
     )
 
+    data = managed.assembly_files.data
+    apphost_runfile = True
+    describe_publish = ctx.attr.self_contained and publish.runtime_identifier.startswith("linux-") and not ctx.attr.ready_to_run
+    if describe_publish:
+        # Bazel deduplicates identical Files first, then the last distinct
+        # configuration at an rlocation wins. Ship that same winner in layers.
+        data_by_path = {to_rlocation_path(ctx, file): file for file in depset(data).to_list()}
+
+        # Bazel adds the executable last. If data masks its runfiles copy,
+        # the executable beside the DLL and its group must still exist.
+        host_path = to_rlocation_path(ctx, apphost)
+        data_by_path[host_path] = apphost
+        apphost_runfile = not _has_runfile_ancestor(host_path, data_by_path)
+        data = [
+            file
+            for path, file in data_by_path.items()
+            if path != host_path and not _has_runfile_ancestor(path, data_by_path)
+        ]
+
     output_groups = _publish_layers(
         ctx,
         dicts.add(
             entries,
             {file.basename: file for file in [apphost, managed.runtimeconfig, managed.depsjson]},
-            _runfiles_entries(ctx, apphost, managed.assembly_files.data),
+            _runfiles_entries(ctx, apphost, data, include_executable = apphost_runfile),
         ),
         managed.layers,
     )
 
-    return [
+    group_info = []
+    if describe_publish:
+        # Apphost siblings have publish-relative paths outside the runfiles
+        # tree. Keep their original inputs so each layer can build independently.
+        siblings = {layer: [] for layer in _LAYERS}
+        for path, source in entries.items():
+            siblings[managed.layers.get(source.path, "app")].append((path, source))
+        for file in [apphost, managed.runtimeconfig, managed.depsjson]:
+            siblings["app"].append((file.basename, file))
+
+        groups = {layer: [] for layer in _LAYERS}
+        owners, metadata = project_data(_binary(ctx), [publish.assembly_info] + publish.transitive_runtime_deps, data)
+        data_layers = {}
+        fine_groups = {}
+        for file in data:
+            layer = managed.layers.get(file.path, "app")
+            data_layers[file] = layer
+            if file in owners:
+                fine_groups.setdefault(owners[file], []).append(file)
+            else:
+                # External assembly providers may expose only flattened files.
+                groups[layer].append(file)
+        groups["app"].append(apphost)
+        group_info.append(PublishGroupsInfo(
+            siblings = siblings,
+            apphost_runfile = apphost_runfile,
+            data_layers = data_layers,
+            fine_groups = [(name, depset(files), metadata.get(name)) for name, files in fine_groups.items()],
+            files = {layer: depset(files) for layer, files in groups.items()},
+            repo_mapping = _binary(ctx)[DefaultInfo].files_to_run.repo_mapping_manifest,
+        ))
+
+    return group_info + [
         DefaultInfo(
             executable = apphost,
             files = depset([apphost, main_dll, managed.runtimeconfig, managed.depsjson] + published),
@@ -354,7 +417,7 @@ def _directory_publish(ctx, publish, managed):
             # resolves them with the runfiles library, and packaging has to
             # carry runfiles along (`include_runfiles` on rules_pkg's
             # `pkg_tar`, for one).
-            runfiles = ctx.runfiles(files = managed.assembly_files.data),
+            runfiles = ctx.runfiles(files = data),
         ),
         OutputGroupInfo(**output_groups),
     ]
@@ -785,7 +848,7 @@ def _dependency_layers(transitive_runtime_deps, runtime_pack_info, ready_to_run 
 
     return layers
 
-def _runfiles_entries(ctx, executable, data, beside = []):
+def _runfiles_entries(ctx, executable, data, beside = [], include_executable = True):
     """The runfiles tree a layer carries for the publish's executable.
 
     Laid out as Bazel lays it out beside an executable: every runfile at its
@@ -797,6 +860,7 @@ def _runfiles_entries(ctx, executable, data, beside = []):
         executable: The published executable.
         data: The data files the publish carries as runfiles.
         beside: The (path, File) pairs also carried as runfiles beside the executable.
+        include_executable: Whether the executable is visible in the runfiles tree.
 
     Returns:
         The File at each path of the tree.
@@ -804,7 +868,9 @@ def _runfiles_entries(ctx, executable, data, beside = []):
     root = executable.basename + ".runfiles"
     here = paths.dirname(to_rlocation_path(ctx, executable))
 
-    entries = {"{}/{}".format(root, to_rlocation_path(ctx, file)): file for file in data + [executable]}
+    entries = {"{}/{}".format(root, to_rlocation_path(ctx, file)): file for file in data}
+    if include_executable:
+        entries["{}/{}".format(root, to_rlocation_path(ctx, executable))] = executable
 
     for (path, file) in beside:
         entries["{}/{}/{}".format(root, here, path)] = file
@@ -867,11 +933,14 @@ _publish_binary = rule(
     # Read by the C/C++ toolchain a NativeAOT publish links with.
     fragments = ["cpp"],
     attrs = {
+        "_aspect_rule_hints": attr.label_list(default = [Label(":describer")]),
+        "_runfiles_group_attrs": attr.string_list(default = []),
         "binary": attr.label(
             doc = "The .NET binary to publish.",
             # The `native_tools` branch carries only the compiler.
             providers = [[DotnetBinaryInfo], [DotnetNativeToolsInfo]],
             cfg = publish_binary_transition,
+            aspects = [publish_data_aspect],
             mandatory = True,
         ),
         "self_contained": attr.bool(

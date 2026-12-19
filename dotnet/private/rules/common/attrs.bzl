@@ -14,6 +14,7 @@ load("//dotnet/private/transitions:default_transition.bzl", "default_transition"
 # transition to the default configuration, so that a .NET target producing one
 # is not built for this target's framework.
 COMMON_ATTRS = {
+    "_publish_data_attrs": attr.string_list(default = ["data", "deps"]),
     "embed_sources": attr.bool(
         doc = """Whether the PDB embeds the source files. Unset, follows `//dotnet/settings:embed_all_sources`.""",
         mandatory = False,
